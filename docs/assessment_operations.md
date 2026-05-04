@@ -244,6 +244,183 @@ Webアプリケーション診断は、以下の順序で進める。
 - 速度やリトライを過度に上げない
 - UDP、大量ポート、認証試行、ディレクトリ探索は事前合意に従う
 
+### 5.4 実際の手順とコマンド例
+以下は、合意済みの対象に対して診断員が実行するコマンド例である。  
+`example.com`、`192.0.2.10`、ポート番号、保存先は案件ごとに置き換える。
+
+#### 5.4.1 作業ディレクトリと対象リストを準備する
+
+```bash
+PROJECT=example-assessment
+DATE=$(date +%F)
+
+mkdir -p "$PROJECT"/{00_scope,01_connection,02_recon,03_zap,04_evidence,05_findings,06_report}
+printf '%s\n' example.com > "$PROJECT/00_scope/targets_fqdn.txt"
+printf '%s\n' 192.0.2.10 > "$PROJECT/00_scope/targets_ip.txt"
+```
+
+対象リストには、合意済みのFQDN、IPアドレスのみを記載する。ワイルドカード、推測したサブドメイン、隣接IPレンジは、明示的に許可されている場合のみ追加する。
+
+#### 5.4.2 診断元と接続状態を確認する
+
+```bash
+curl -s https://ifconfig.me | tee "$PROJECT/01_connection/${DATE}_source_ip.txt"
+dig +short A example.com | tee "$PROJECT/01_connection/${DATE}_dns_a_example.com.txt"
+dig +short AAAA example.com | tee "$PROJECT/01_connection/${DATE}_dns_aaaa_example.com.txt"
+```
+
+HTTP/HTTPSの到達性は、まずヘッダ取得で確認する。
+
+```bash
+curl -k -I --max-time 10 https://example.com/ \
+  | tee "$PROJECT/01_connection/${DATE}_https_head_example.com.txt"
+```
+
+TLS証明書の概要を確認する。
+
+```bash
+openssl s_client -connect example.com:443 -servername example.com </dev/null \
+  | tee "$PROJECT/02_recon/${DATE}_tls_s_client_example.com_443.txt"
+```
+
+#### 5.4.3 プラットフォーム診断の初期確認
+TCPの公開ポート確認例。`-Pn` はICMP応答がない環境でも確認するために使う。速度やポート範囲は合意条件に合わせる。
+
+```bash
+nmap -Pn --top-ports 1000 --open --reason \
+  -oA "$PROJECT/02_recon/${DATE}_nmap_tcp_top1000" \
+  -iL "$PROJECT/00_scope/targets_ip.txt"
+```
+
+公開ポートが判明した後、対象ポートを絞ってサービス情報を確認する。
+
+```bash
+nmap -Pn -sV -sC -p 22,80,443 \
+  -oA "$PROJECT/02_recon/${DATE}_nmap_service_22_80_443" \
+  -iL "$PROJECT/00_scope/targets_ip.txt"
+```
+
+UDPスキャンは負荷や検知影響が出やすいため、許可されている場合のみ低速・限定ポートで実施する。
+
+```bash
+nmap -Pn -sU -p 53,123,161 --max-retries 2 --host-timeout 10m \
+  -oA "$PROJECT/02_recon/${DATE}_nmap_udp_limited" \
+  -iL "$PROJECT/00_scope/targets_ip.txt"
+```
+
+#### 5.4.4 Webアプリケーション診断の初期確認
+ZAPを `127.0.0.1:8080` で起動し、curlもZAP経由にしてリクエストを残す。
+
+```bash
+curl -k -x http://127.0.0.1:8080 -I https://example.com/ \
+  | tee "$PROJECT/03_zap/${DATE}_zap_proxy_head_example.com.txt"
+```
+
+画面やAPIのレスポンスを、ヘッダと本文に分けて保存する。
+
+```bash
+curl -k -x http://127.0.0.1:8080 \
+  -D "$PROJECT/04_evidence/${DATE}_WA-recon_example.com_headers.txt" \
+  -o "$PROJECT/04_evidence/${DATE}_WA-recon_example.com_body.html" \
+  https://example.com/
+```
+
+ログインが必要な画面では、ブラウザでログインしてZAPに履歴を残す。curlで再現する場合は、診断用Cookieのみを使い、保存ファイルを案件内に限定する。
+
+```bash
+curl -k -x http://127.0.0.1:8080 \
+  -b "$PROJECT/03_zap/cookies.txt" \
+  -c "$PROJECT/03_zap/cookies.txt" \
+  -D "$PROJECT/04_evidence/${DATE}_WA-auth_headers.txt" \
+  -o "$PROJECT/04_evidence/${DATE}_WA-auth_body.html" \
+  https://example.com/member/
+```
+
+#### 5.4.5 入力点ごとの再現確認
+ZAP Alertや手動確認で気になる入力点が見つかった場合は、1パラメータずつ条件を変えて再送する。
+
+GETパラメータの確認例:
+
+```bash
+curl -k -x http://127.0.0.1:8080 \
+  -D "$PROJECT/04_evidence/${DATE}_WA-01_search_headers.txt" \
+  -o "$PROJECT/04_evidence/${DATE}_WA-01_search_body.html" \
+  "https://example.com/search?q=XSS_TEST_01"
+```
+
+POSTフォームの確認例:
+
+```bash
+curl -k -x http://127.0.0.1:8080 \
+  -X POST https://example.com/search \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data 'q=XSS_TEST_01&category=all' \
+  -D "$PROJECT/04_evidence/${DATE}_WA-01_post_headers.txt" \
+  -o "$PROJECT/04_evidence/${DATE}_WA-01_post_body.html"
+```
+
+JSON APIの確認例:
+
+```bash
+curl -k -x http://127.0.0.1:8080 \
+  -X POST https://example.com/api/search \
+  -H 'Content-Type: application/json' \
+  --data '{"q":"XSS_TEST_01","category":"all"}' \
+  -D "$PROJECT/04_evidence/${DATE}_WA-api_headers.txt" \
+  -o "$PROJECT/04_evidence/${DATE}_WA-api_body.json"
+```
+
+レスポンス内に投入値が反映されたか確認する。
+
+```bash
+grep -n 'XSS_TEST_01' "$PROJECT/04_evidence/${DATE}_WA-01_search_body.html" \
+  | tee "$PROJECT/04_evidence/${DATE}_WA-01_search_reflection.txt"
+```
+
+#### 5.4.6 HTTPヘッダ・TLSの確認
+HTTPレスポンスヘッダを保存し、セキュリティヘッダやサーバ情報を確認する。
+
+```bash
+curl -k -I https://example.com/ \
+  | tee "$PROJECT/04_evidence/${DATE}_WA-33_security_headers.txt"
+```
+
+TLSバージョンや証明書の確認は、`openssl s_client` の結果を証跡として保存する。
+
+```bash
+openssl s_client -tls1_2 -connect example.com:443 -servername example.com </dev/null \
+  | tee "$PROJECT/04_evidence/${DATE}_WA-30_tls12_example.com.txt"
+```
+
+古いTLSバージョンの確認は、対象側への影響は小さいが、誤解を避けるため報告書には「接続可否」「証跡」「確認コマンド」をセットで記載する。
+
+```bash
+openssl s_client -tls1 -connect example.com:443 -servername example.com </dev/null \
+  | tee "$PROJECT/04_evidence/${DATE}_WA-30_tls10_example.com.txt"
+```
+
+#### 5.4.7 証跡を整理する
+診断項目IDごとに証跡を一覧化する。
+
+```bash
+find "$PROJECT/04_evidence" -type f | sort \
+  | tee "$PROJECT/05_findings/${DATE}_evidence_index.txt"
+```
+
+指摘候補ごとに、対象、条件、判定、証跡ファイルをメモする。
+
+```text
+ID: WA-01
+対象: https://example.com/search?q=
+判定: OK / NG / N/A / 保留
+条件: q に XSS_TEST_01 を投入
+根拠: レスポンス本文に反射あり、HTMLエスケープあり
+証跡:
+  - 04_evidence/2026-05-04_WA-01_search_headers.txt
+  - 04_evidence/2026-05-04_WA-01_search_body.html
+  - 04_evidence/2026-05-04_WA-01_search_reflection.txt
+```
+
 ---
 
 ## 6. 証跡管理
