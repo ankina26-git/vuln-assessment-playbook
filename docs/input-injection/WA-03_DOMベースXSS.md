@@ -1,162 +1,99 @@
-# WA-03 DOMベースXSS（DOM-based XSS）
+# WA-03 DOMベースXSS（DOM-based Cross-Site Scripting）
 
-## 0. 概要
-DOMベースXSSは、サーバではなく **クライアント側JavaScriptの処理**により、  
-ユーザー入力（URL・パラメータ・DOM要素）がHTML/JavaScriptとして解釈・実行される脆弱性である。
+## 用語
 
-本手順では、`location` / `document` / `innerHTML` / `onclick` 等を用いた  
-**JavaScript主導の画面遷移・描画処理**に対し、DOM操作の安全性を確認する。
+| 略語 | 正式名 | 説明 |
+|------|--------|------|
+| WA | Web Application Assessment | Webアプリケーション診断 |
+| XSS | Cross-Site Scripting | クロスサイトスクリプティング |
+| DOM | Document Object Model | JavaScriptから操作するHTMLツリー構造表現 |
+| Source | DOM XSS Source | URLパラメータ・ハッシュ・LocalStorage等、攻撃者が制御可能な入力点 |
+| Sink | DOM XSS Sink | `innerHTML`・`document.write`・`eval`等、コードとして解釈される出力先 |
+| CSP | Content Security Policy | スクリプト実行元を制限するレスポンスヘッダ |
 
----
+## 概要
 
-## 1. 目的
-- クライアント側JavaScriptに起因するXSSが存在しないことを確認する
-- サーバレスポンスに痕跡が残らない脆弱性についても、**診断員が挙動確認により有無判定**できるようにする
+DOMベースXSSは、サーバではなくクライアント側JavaScriptの処理により、URLパラメータ・ハッシュ・DOM要素等(Source)が`innerHTML`・`document.write`・`eval`等(Sink)で危険に処理されてスクリプトが実行される脆弱性である。サーバログには痕跡が残らないため、ブラウザのDOM挙動を主証跡とする。
 
----
+## 対象
 
-## 2. 対象（記入欄）
-- 対象ページID（30ページ内の番号など）：  
-- 対象URL：  
-- 入力元（該当するものを全て記載）：
-  - URLパラメータ
-  - ハッシュ（`#`）
-  - フォーム入力値
-  - hidden項目
-  - Cookie / LocalStorage / SessionStorage
-- 対象JavaScript関数／処理：
-  - 例：`javascript:toTifEsSch()`  
-- 認証要否：要 / 不要
+- URLパラメータ、ハッシュ(`#...`)、QueryString
+- `localStorage` / `sessionStorage` / `Cookie` から読む値
+- `postMessage` 受信処理
+- `innerHTML` / `outerHTML` / `document.write` / `eval` / `setTimeout(string)` 等のSink
 
----
+## 攻撃イメージ
 
-## 3. 使用ツール
-- OWASP ZAP（通信観測用）
-- ブラウザ（診断専用推奨：Firefox）
-- ブラウザ開発者ツール（Console / Elements / Sources）
+```mermaid
+sequenceDiagram
+    actor Attacker as 攻撃者
+    actor Victim as 被害者
+    participant Browser as 被害者ブラウザ<br/>(JavaScript)
+    participant Server as 対象サーバ
+    Attacker->>Victim: 罠URL送付<br/>(?#name=<img src=x onerror=...>)
+    Victim->>Server: GET / (通常HTML)
+    Server-->>Victim: HTML+JS (Sourceを参照するJS)
+    Note over Browser: location.hashを読み<br/>innerHTMLに書き込み
+    Browser->>Browser: DOM上で<img>生成<br/>onerror発火
+    Browser->>Attacker: 窃取データ送信
+```
 
----
+## 調査フロー
 
-## 4. 前提条件・安全対策
-- DOM XSS は **サーバログに残らない** 場合があるため、画面挙動・DOM変化を主証跡とする
-- 本番影響を考慮し、以下を遵守する
-  - ペイロードは最小限
-  - 無限ループや大量DOM生成を誘発しない
-  - 原則「実行確認」より「危険なDOM操作の成立」でNG判定とする
+```mermaid
+flowchart TD
+    A[ブラウザ開発者ツールで<br/>JSコードを確認] --> B[Sourceを探す<br/>location/storage/cookie]
+    B --> C[Sinkを探す<br/>innerHTML/eval/document.write]
+    C --> D[URLに識別文字列付与<br/>?param=DOM_TEST]
+    D --> E{DOMに反映?}
+    E -->|No| OK[OK判定]
+    E -->|Yes| F[挿入方法を確認<br/>textContent vs innerHTML]
+    F --> G{安全API使用?}
+    G -->|Yes| OK
+    G -->|No| NG[NG判定]
+```
 
----
+## 調査手順
 
-## 5. 手順
+1. 対象ページをブラウザで表示し、開発者ツールのSourcesタブでJavaScriptコードを確認する。
+2. Sourceとなる箇所(`location.search`、`location.hash`、`document.referrer`、`localStorage`等)を洗い出す。
+3. Sinkとなる箇所(`innerHTML`、`outerHTML`、`document.write`、`eval`、`setTimeout(string)`、`location.href`代入等)を洗い出す。
+4. URLに識別文字列(`?domtest=DOM_TEST_01`、`#DOM_TEST_02`)を付与してアクセスし、ElementsタブでDOMに反映されるか確認する。
+5. 反映あり時、挿入方法を確認する(`textContent`なら安全、`innerHTML`なら要注意)。
+6. 危険文脈に入る場合のみ、最小ペイロード(`<dom_xss_test>`、`"><dom_xss_test>`)で実行可否を確認する。
+7. ZAPのActive Scanでは検出困難なため、ブラウザ上のDOM挙動を主証跡とする。
 
-### 5.1 JavaScript主導の入力経路を洗い出す
-1. 対象ページをブラウザで表示する
-2. HTMLソースおよび開発者ツールを確認し、以下を探す
-   - `onclick="..."` / `onchange="..."` 等のイベント属性
-   - `javascript:` スキームによるリンク
-   - `location.href` / `location.search` / `location.hash`
-   - `document.write` / `innerHTML` / `outerHTML`
-   - URLパラメータを参照している処理
-3. 関連するJavaScript関数名・処理内容を控える
+## コマンド例
 
-**証跡**
-- 該当JSコード（抜粋）
-- 関数名・呼び出し元
+```bash
+# URL/ハッシュに識別子を付けてアクセス（ブラウザ操作の補助）
+curl -k -x http://127.0.0.1:8080 \
+  "https://example.com/page?q=DOM_TEST_01" \
+  -o evidence/WA-03_server_response.html
 
----
+# JavaScriptソースを取得
+curl -k -x http://127.0.0.1:8080 \
+  https://example.com/static/app.js \
+  -o evidence/WA-03_app.js
 
-### 5.2 URL／DOM由来の入力値が使用されているか確認
-1. URLに任意の識別文字列を付与してアクセスする
-   - 例：  
-     - `?domtest=DOM_XSS_TEST_01`  
-     - `#DOM_XSS_TEST_02`
-2. ページ表示後、以下を確認する
-   - 画面上に識別文字列が表示されるか
-   - DOM（Elements）内に文字列が出現しているか
-   - JavaScriptエラーが発生していないか
-3. JavaScriptがどの入力値を参照しているかを特定する
+# Source/Sinkの静的検索
+grep -nE 'location\.(search|hash|href)|document\.(write|referrer)|innerHTML|eval' \
+  evidence/WA-03_app.js
+```
 
----
+## 判定
 
-### 5.3 DOM反映箇所と文脈を特定する
-反映が確認できた場合、DOM上の文脈を分類する。
+- OK: 外部入力がDOMに反映されない、または`textContent`等の安全APIで処理される。
+- NG: `innerHTML`等の危険Sinkで外部入力が処理され、HTML/JSとして解釈される文脈に挿入される。
+- N/A: クライアント側で外部入力を扱うJavaScriptが存在しない。
 
-- A：テキストノード
-- B：HTML属性値
-- C：HTMLとして挿入（`innerHTML` 等）
-- D：イベント属性
-- E：JavaScriptコード文字列
+## 証跡
 
-1. Elementsタブで反映箇所を確認する
-2. 反映前後のDOM構造を比較し、挿入方法を判断する
-3. サニタイズ処理（`textContent` 等）が使われているか確認する
+該当URL、入力値(URL/ハッシュ/Storage値)、関連JavaScriptコード抜粋、Elementsタブの反映箇所スクリーンショット、再現手順を保存する。
 
----
+## 関連項目
 
-### 5.4 最小限の危険性確認（必要な場合のみ）
-> 実行確認は最終手段とし、**HTML/JSとして解釈される文脈に入った時点でNG判定**とする。
-
-#### 推奨テスト文字列
-- `<dom_xss_test>`
-- `"><dom_xss_test>`
-- `</script><dom_xss_test>`
-
-#### JS文脈の場合（慎重）
-- `";console.log(1);//`
-
-1. URLや入力値を上記に置換して再アクセスする
-2. 以下を確認する
-   - DOMに意図しないタグが生成されていないか
-   - イベント属性が生成されていないか
-   - コンソールエラーや警告が出ていないか
-
----
-
-### 5.5 ZAP Alert の位置づけ
-- DOM XSS は ZAP の Active Scan では検出されないことが多い
-- ZAPは以下の補助目的で使用する
-  - URLパラメータの把握
-  - JavaScript取得（JSファイルの確認）
-- **判定根拠はブラウザ上のDOM挙動を優先**する
-
----
-
-## 6. 確認ポイント（チェックリスト）
-- [ ] JavaScriptが外部入力（URL/DOM）を参照している
-- [ ] 入力値が `innerHTML` 等で直接DOMに挿入されていない
-- [ ] 適切なエスケープ／サニタイズが行われている
-- [ ] 危険な文脈（HTML/JS/イベント）に入らない
-- [ ] 同一条件で再現性がある
-
----
-
-## 7. 判定基準
-- **OK**
-  - 外部入力がDOMに反映されない、または安全なAPI（`textContent` 等）で処理される
-- **NG**
-  - 外部入力がHTML/JSとして解釈され得る文脈に挿入される
-  - DOM操作によりスクリプト実行やイベント発火が成立する
-- **N/A**
-  - クライアント側で外部入力を扱うJavaScriptが存在しない
-
----
-
-## 8. 証跡（必須）
-- 該当URL（完全なURL）
-- 入力値（URL/ハッシュ/DOM値）
-- 関連JavaScriptコード（抜粋）
-- DOM構造（Elements表示のスクリーンショット）
-- 再現手順
-
----
-
-## 9. 記録欄
-- 実施日：  
-- 実施者：  
-- 結果：OK / NG / N/A  
-- 根拠（簡潔に）：  
-- 特記事項（JS構造など）：  
-- 関連ID：
-  - WA-01（反射型XSS）
-  - WA-02（格納型XSS）
-  - WA-21（CSRF：JS送信処理がある場合）
-  - WA-33（CSP）
+- [WA-01 反射型XSS](./WA-01_反射型XSS.md)
+- [WA-02 格納型XSS](./WA-02_格納型XSS.md)
+- [WA-21 CSRF](../auth-session/WA-21_CSRF.md)（JS送信処理がある場合）
+- [WA-33 セキュリティヘッダ](../https-header/WA-33_セキュリティヘッダ.md)（CSP）
